@@ -387,14 +387,36 @@ class MOEBindings {
                                                             intptr_t output) {
       return cpuinfer_interface(moe, qlen, k, expert_ids, weights, input, output, false);
     }
-    // C entry point for a caller outside this module that owns its buffers and its thread (a mailbox server):
-    // runs one forward on the calling thread and returns once `output` is written. No task queue, no copies.
-    static void direct(void* moe, int* qlen, int k, const int64_t* expert_ids, const float* weights, const void* input,
-                       void* output) {
-      static_cast<TP_MOE<T>*>(moe)->forward(qlen, k, expert_ids, weights, input, output, false);
+    // Most tokens one forward may take: the per-NUMA scratch is sized by max_len (AMX) or group_max_len
+    // (llamafile), the TP output by the larger. Without knowing which one a backend sizes, take both limits.
+    static int direct_capacity(const GeneralMOEConfig& c) {
+      if (c.max_len > 0 && c.group_max_len > 0) return std::min(c.max_len, c.group_max_len);
+      return std::max(c.max_len, c.group_max_len);
     }
-    static std::pair<intptr_t, intptr_t> direct_entry(std::shared_ptr<TP_MOE<T>> moe) {
-      return std::make_pair((intptr_t)&direct, (intptr_t)moe.get());
+    // C entry point for a caller outside this module that owns its buffers and its thread (a mailbox server):
+    // runs one forward on the calling thread and returns 0 once `output` is written. No task queue, no copies.
+    // Nothing may unwind through a C caller, so it never throws: a qlen outside [1, capacity] or a k other than the
+    // layer's top-k returns 1 without touching `output`, and an exception from the forward returns 2.
+    static int direct(void* moe, int* qlen, int k, const int64_t* expert_ids, const float* weights, const void* input,
+                      void* output) noexcept {
+      auto* m = static_cast<TP_MOE<T>*>(moe);
+      if (qlen == nullptr || *qlen < 1 || *qlen > direct_capacity(m->config) || k != m->config.num_experts_per_tok) {
+        return 1;
+      }
+      try {
+        m->forward(qlen, k, expert_ids, weights, input, output, false);
+      } catch (const std::exception& e) {
+        std::fprintf(stderr, "[kt-kernel] forward_entry: layer %d: %s\n", m->config.layer_idx, e.what());
+        return 2;
+      } catch (...) {
+        return 2;
+      }
+      return 0;
+    }
+    static py::tuple direct_entry(std::shared_ptr<TP_MOE<T>> moe) {
+      const GeneralMOEConfig& c = moe->config;
+      return py::make_tuple((intptr_t)&direct, (intptr_t)moe.get(), direct_capacity(c), c.hidden_size,
+                            c.num_experts_per_tok);
     }
   };
 };
@@ -688,9 +710,10 @@ void bind_moe_module(py::module_& moe_module, const char* name) {
            py::overload_cast<std::shared_ptr<MoeClass>, intptr_t, int, intptr_t, intptr_t, intptr_t, intptr_t, bool>(
                &MoeBindings::ForwardBindings::cpuinfer_interface))
       .def("forward_entry", &MoeBindings::ForwardBindings::direct_entry,
-           "(function pointer, object pointer) of a C entry point void(void* moe, int* qlen, int k, const int64_t* "
-           "expert_ids, const float* weights, const void* input, void* output) that runs one forward on the calling "
-           "thread. The MoE object must outlive every call.")
+           "(fn, obj, capacity, hidden_size, num_experts_per_tok): fn is a C entry point int(void* moe, int* qlen, "
+           "int k, const int64_t* expert_ids, const float* weights, const void* input, void* output) that runs one "
+           "forward on the calling thread and returns 0, or nonzero without throwing (1: qlen outside [1, "
+           "capacity] or k != num_experts_per_tok, 2: the forward failed). The MoE object must outlive every call.")
       .def("warm_up", &MoeClass::warm_up)
       .def("load_weights", &MoeClass::load_weights)
       .def("forward", &MoeClass::forward_binding);
