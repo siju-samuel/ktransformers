@@ -804,9 +804,21 @@ python -c "import kt_kernel; print(kt_kernel.kt_kernel_ext.gpu_backend)"   # pri
 (`-DKTRANSFORMERS_XPU_MAILBOX=OFF` skips it; `-DKT_XPU_AOT_DEVICES=...` picks the ahead-of-time GPU targets). Instead
 of host callbacks, GPU kernels on the caller's queue hand a layer's tokens to a CPU proxy thread through a mailbox and
 wait (bounded) for its answer, so the whole hybrid MoE layer records into an XPU graph. The proxy runs a layer's CPU
-experts through `MOE.forward_entry()`. API: `create(queue, max_tokens, hidden, topk)`, `register_layer(box, layer,
-*moe.forward_entry())`, `dispatch(queue, box, layer, x, ids, ids_bits, weights, n)`, `combine(queue, box, y, n,
-max_polls)` (y += CPU output), `stats(box)`. SGLang uses it with `SGLANG_KT_GPU_INITIATED_MAX_TOKENS`.
+experts through `MOE.forward_entry()`. API:
+
+- `create(queue, max_tokens, hidden, topk)` returns a mailbox, shared by every caller with the same context and shape.
+- `register_layer(box, moe)` returns the handle of one MoE layer and keeps `moe` alive until `release(box, handle)`.
+  Same-shaped models get different handles, so they never run each other's experts.
+- `dispatch(queue, box, handle, x, ids, ids_bits, weights, n)` and `combine(queue, box, y, n, max_polls)` (y += CPU
+  output) alternate on each queue. Each queue gets its own slot, so a graph's capture queue never shares buffers with
+  the eager queue. `n` may not exceed the layer's `max_len` or the mailbox's `max_tokens`.
+- A request fails when the GPU stops waiting after `max_polls` polls or when the CPU forward fails. The GPU then adds
+  nothing for that request, and every later hand-off on the slot is refused (and adds nothing) until `reset(box)`,
+  which waits for outstanding CPU work. `check(box)` raises once any request has failed: call it after synchronising,
+  before the forward pass's output is used.
+- `stats(box)` returns the counters.
+
+SGLang uses it with `SGLANG_KT_GPU_INITIATED_MAX_TOKENS`.
 
 | Variable | Values | Description |
 |----------|--------|-------------|
